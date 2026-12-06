@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Запуск всех этапов исследования N-BEATSx."""
+"""Запуск исследования N-BEATSx или CatBoost."""
 
 import argparse
 import logging
@@ -79,7 +79,7 @@ def configure_cpu(config):
     return report
 
 
-def main(check_cpu=False):
+def main(check_cpu=False, model_type="nbeatsx"):
     # 1. Загрузка конфигурации и настройка окружения
     PROJECT_ROOT = Path(__file__).resolve().parent
     with open(PROJECT_ROOT / 'configs/config.yaml', encoding='utf-8') as file:
@@ -106,7 +106,7 @@ def main(check_cpu=False):
 
     # Отдельная папка для каждого запуска, чтобы не перезаписывать результаты.
     run_timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    RUN_DIR = PROJECT_ROOT / config['paths']['results_dir'] / f'run_{run_timestamp}'
+    RUN_DIR = PROJECT_ROOT / config['paths']['results_dir'] / (f'run_catboost_{run_timestamp}' if model_type == "catboost" else f'run_{run_timestamp}')
     PICTURES_DIR = RUN_DIR / Path(config['paths']['pictures_dir']).name
     RESULTS_DIR = RUN_DIR / 'results'
     PICTURES_DIR.mkdir(parents=True, exist_ok=True)
@@ -127,12 +127,13 @@ def main(check_cpu=False):
     df = load_data(PROJECT_ROOT / config['paths']['data_file'])
 
     # 3. Детальный анализ временного ряда (EDA)
-    run_eda(df, PICTURES_DIR)
+    if model_type == "nbeatsx":
+        run_eda(df, PICTURES_DIR)
 
     # 4. Формирование признаков
     df_prepared = prepare_features(df)
 
-    # 5. Подготовка данных для N-BEATSx
+    # 5. Общая подготовка данных для обеих моделей
     df_nf, available_exog = prepare_model_data(df_prepared, config)
 
     # 6. Разделение на выборки
@@ -140,7 +141,11 @@ def main(check_cpu=False):
 
     # 7. Обучение модели
     start = time.perf_counter()
-    nf, model_name = train_model(df_train, df_valid, available_exog, config)
+    if model_type == "catboost":
+        from src.catboost_model import train_catboost
+        nf, model_name = train_catboost(df_train, df_valid, config)
+    else:
+        nf, model_name = train_model(df_train, df_valid, available_exog, config)
 
     training_seconds = time.perf_counter() - start
 
@@ -162,6 +167,9 @@ def main(check_cpu=False):
     (RESULTS_DIR / 'config_used.yaml').write_text(
         yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding='utf-8')
     packages = ['neuralforecast', 'torch', 'pandas', 'numpy', 'scikit-learn']
+    if model_type == 'catboost':
+        packages.append('catboost')
+        (RESULTS_DIR / 'catboost_params.txt').write_text(str(nf.model.get_all_params()), encoding='utf-8')
     # Фиксируем версию кода, если Git доступен в текущем окружении.
     try:
         commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'],
@@ -172,10 +180,11 @@ def main(check_cpu=False):
     except (OSError, subprocess.CalledProcessError):
         git_info = 'Git: версия не определена в текущем окружении'
     (RESULTS_DIR / 'environment.txt').write_text(
-        f'Python: {sys.version}\n'
+        f'Модель: {model_name}\nPython: {sys.version}\n'
         + '\n'.join(f'{name}: {version(name)}' for name in packages)
-        + f'\nSeed модели: {getattr(nf.models[0], "random_seed", "не установлен")}\n'
-        + f'Train: {len(df_train)}; Valid: {len(df_valid)}; Test: {len(df_test)}\n',
+        + f'\nSeed модели: {getattr(nf.models[0], "random_seed_", getattr(nf.models[0], "random_seed", "не установлен"))}\n'
+        + f'Train: {len(df_train)}; Valid: {len(df_valid)}; Test: {len(df_test)}\n'
+        + git_info + '\n',
         encoding='utf-8')
 
     # Не оцениваем модель, если прогноз получен не для всех часов теста.
@@ -190,13 +199,15 @@ def main(check_cpu=False):
     mae, rmse, mape, mase = evaluate_model(df_test_with_pred, df_all_predictions, df_train, RESULTS_DIR)
 
     # 10. Визуализация результатов
-    visualize_results(df_test_with_pred, mae, rmse, mape, mase,
-                      PICTURES_DIR, RUN_DIR)
+    if model_type == "nbeatsx":
+        visualize_results(df_test_with_pred, mae, rmse, mape, mase,
+                          PICTURES_DIR, RUN_DIR)
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Запуск исследования N-BEATSx')
+    parser = argparse.ArgumentParser(description='Запуск исследования N-BEATSx или CatBoost')
     parser.add_argument('--check-cpu', action='store_true',
                         help='Проверить ограничение CPU без загрузки данных и обучения')
+    parser.add_argument('--model', choices=['nbeatsx', 'catboost'], default='nbeatsx')
     args = parser.parse_args()
-    main(check_cpu=args.check_cpu)
+    main(check_cpu=args.check_cpu, model_type=args.model)
