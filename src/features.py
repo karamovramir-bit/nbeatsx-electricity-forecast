@@ -124,6 +124,11 @@ def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
     df['may_pre_holiday'] = ((df['Date'].dt.month == 4) & (df['Date'].dt.day == 30)).astype(int)
     df['may_post_holiday'] = ((df['Date'].dt.month == 5) & (df['Date'].dt.day == 10)).astype(int)
 
+    # --- Историческая температура ---
+    # Используем значение за 24 часа до соответствующей исторической отметки.
+    # Сдвиг до удаления начальных строк сохраняет прежние границы выборок.
+    df['Temperature_lag24h'] = df['Temperature'].shift(24)
+
     # --- Годовые лаги ---
     # Сдвиг на 8760 часов (365*24) и 17520 часов (2*365*24)
     df['lag_1year'] = df['Volume'].shift(8760)

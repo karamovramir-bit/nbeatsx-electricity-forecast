@@ -11,7 +11,8 @@ import pandas as pd
 from tqdm import tqdm
 
 
-def block_forecast_monthly(nf_model, history_df, test_df, horizon, exog_list, model_name, df_nf, step=24):
+def block_forecast_monthly(nf_model, history_df, test_df, horizon, exog_list,
+                           model_name, df_nf, step=24, *, future_exog):
     predictions = []
     current_history = history_df.copy().sort_values('ds')
     test_sorted = test_df.sort_values('ds').reset_index(drop=True)
@@ -31,10 +32,12 @@ def block_forecast_monthly(nf_model, history_df, test_df, horizon, exog_list, mo
         future_times = pd.date_range(
             start=block_times.iloc[0],
             periods=horizon,
-            freq='H'
+            freq='h'
         )
-        futr_block = df_nf[df_nf['ds'].isin(future_times)][['ds'] + exog_list].copy()
-        if len(futr_block) < horizon:
+        # В будущий блок передаются только известные заранее признаки.
+        futr_block = df_nf[df_nf['ds'].isin(future_times)][['ds'] + future_exog].copy()
+        futr_block = futr_block.sort_values('ds').reset_index(drop=True)
+        if not pd.DatetimeIndex(futr_block['ds']).equals(future_times):
             print(f"⚠️ Не хватает данных для прогноза на {horizon} часов от {block_times.iloc[0]}")
             return pd.DataFrame(), current_history
         futr_block['unique_id'] = 1
@@ -80,7 +83,7 @@ def run_forecasting(nf, df_nf, df_test, available_exog, model_name, config, RESU
     test_start = pd.Timestamp(config['split']['test_start'])
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
-    # Начальная история (2013–2024)
+    # Начальная история до начала тестового периода
     current_history = df_nf[df_nf['ds'] < test_start].copy().sort_values('ds')
     print(f"Начальная история: с {current_history['ds'].min()} по {current_history['ds'].max()}, всего {len(current_history)} записей")
 
@@ -108,8 +111,9 @@ def run_forecasting(nf, df_nf, df_test, available_exog, model_name, config, RESU
             horizon=horizon,
             exog_list=available_exog,
             model_name=model_name,
-            df_nf=df_nf,  # полная таблица экзогенных признаков
-            step=config['forecast']['step']  # можно изменить
+            df_nf=df_nf,
+            step=config['forecast']['step'],
+            future_exog=config['future_exogenous_features']
         )
         if month_preds.empty:
             print(f"❌ Ошибка при прогнозировании месяца {month_name}. Выполнение прервано.")

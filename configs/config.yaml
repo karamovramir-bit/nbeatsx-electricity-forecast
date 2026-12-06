@@ -11,7 +11,7 @@ paths:
 # --- Ограничение вычислительных ресурсов ---
 hardware:
   cpu_usage_percent: 25                 # доля доступных логических CPU, минимум 1
-  
+
 # --- Параметры разбиения на выборки ---
 split:
   train_end: "2023-12-31 23:00:00"      # конец обучающей выборки
@@ -38,17 +38,12 @@ model:
 forecast:
   step: 3                               # шаг обновления истории (часы)
 
-# --- Список экзогенных признаков ---
-# ВАЖНО: порядок должен совпадать с порядком колонок в датафрейме.
-exogenous_features:
+# --- Экзогенные признаки, известные на весь горизонт прогноза ---
+future_exogenous_features:
   - "Hour"
   - "Month"
   - "Weekday"
   - "TypeDay"
-  - "Temperature"
-  - "PredCons"
-  - "PredGen"
-  - "Price"
   - "lag_1year"
   - "lag_2year"
   - "may_day1"
@@ -56,6 +51,13 @@ exogenous_features:
   - "may_mid_holidays"
   - "may_pre_holiday"
   - "may_post_holiday"
+
+# --- Исторические экзогенные признаки ---
+# Температура со сдвигом на 24 часа: консервативное допущение
+# о доступности архивных измерений с учётом интерполяции и публикации.
+# PredCons, PredGen и Price не включены: нет архива версий на момент прогноза.
+historical_exogenous_features:
+  - "Temperature_lag24h"
 
 # --- Параметры для логирования ---
 logging:

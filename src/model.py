@@ -11,12 +11,20 @@ from tqdm import tqdm
 
 def prepare_model_data(df_prepared, config):
     # 5. ПОДГОТОВКА ДАННЫХ ДЛЯ N-BEATSx
-    # Список экзогенных признаков должен включать только те колонки,
-    # которые реально созданы в функции prepare_features.
-    # После исправлений все имена соответствуют данным.
-    exogenous_features = config['exogenous_features']
-    available_exog = [f for f in exogenous_features if f in df_prepared.columns]
-    print(f"\nИспользуемые экзогенные признаки: {available_exog}")
+    future_exog = config['future_exogenous_features']
+    historical_exog = config['historical_exogenous_features']
+    available_exog = future_exog + historical_exog
+    if len(set(available_exog)) != len(available_exog):
+        raise ValueError('Экзогенные признаки повторяются в конфигурации.')
+    missing = [f for f in available_exog if f not in df_prepared.columns]
+    if missing:
+        raise ValueError(f'Отсутствуют заданные экзогенные признаки: {missing}')
+    if df_prepared[available_exog].isna().any().any():
+        raise ValueError('В экзогенных признаках есть пропуски.')
+    for name, columns in [('Будущие', future_exog), ('Исторические', historical_exog)]:
+        message = f'{name} экзогенные признаки: {columns}'
+        print(message)
+        logging.info(message)
 
     df_nf = df_prepared[['Date', 'Volume'] + available_exog].copy()
     df_nf = df_nf.rename(columns={'Volume': 'y', 'Date': 'ds'})
@@ -65,6 +73,29 @@ def split_data(df_nf, available_exog, config):
     return df_train, df_valid, df_test
 
 
+def prepare_fit_data(df_train, df_valid, config):
+    # NeuralForecast выделяет val_size последних записей для валидации.
+    train_end = pd.Timestamp(config['split']['train_end'])
+    valid_end = pd.Timestamp(config['split']['valid_end'])
+    test_start = pd.Timestamp(config['split']['test_start'])
+
+    if (df_train.empty or df_valid.empty
+            or df_train['ds'].iloc[-1] != train_end
+            or df_valid['ds'].iloc[0] != train_end + pd.Timedelta(hours=1)
+            or df_valid['ds'].iloc[-1] != valid_end
+            or valid_end >= test_start
+            or len(df_valid) < config['model']['horizon']):
+        raise ValueError('Некорректные границы выборок для обучения и валидации.')
+
+    df_fit = pd.concat([df_train, df_valid], ignore_index=True)
+    for name, sample in [('Train', df_train), ('Validation', df_valid)]:
+        message = (f"{name} для fit: {sample['ds'].iloc[0]} -> "
+                   f"{sample['ds'].iloc[-1]} ({len(sample)} записей)")
+        print(message)
+        logging.info(message)
+    return df_fit
+
+
 def train_model(df_train, df_valid, available_exog, config):
     # 7. ОБУЧЕНИЕ МОДЕЛИ N-BEATSx (с индикатором выполнения)
     from neuralforecast import NeuralForecast
@@ -88,8 +119,8 @@ def train_model(df_train, df_valid, available_exog, config):
         max_steps=params['max_steps'],
         val_check_steps=params['val_check_steps'],
         early_stop_patience_steps=params['early_stop_patience_steps'],
-        futr_exog_list=available_exog,
-        hist_exog_list=[],
+        futr_exog_list=config['future_exogenous_features'],
+        hist_exog_list=config['historical_exogenous_features'],
         stat_exog_list=[],
         stack_types=params['stack_types'],
         n_blocks=params['n_blocks'],
@@ -104,6 +135,7 @@ def train_model(df_train, df_valid, available_exog, config):
     )
 
     nf = NeuralForecast(models=[model], freq='H')
+    df_fit = prepare_fit_data(df_train, df_valid, config)
 
     # Ошибку обучения передаём в основной поток, чтобы не сообщить об успехе ошибочно.
     training_errors = []
@@ -111,9 +143,8 @@ def train_model(df_train, df_valid, available_exog, config):
     # Функция, которая будет выполняться в отдельном потоке
     def fit_model():
         try:
-            # Вызов из исходного ноутбука сохранён для воспроизведения.
-            # Валидация на 2024 год требует отдельной проверки методики.
-            nf.fit(df=df_train, val_size=len(df_valid))
+            # Последние len(df_valid) записей относятся к периоду валидации.
+            nf.fit(df=df_fit, val_size=len(df_valid))
         except Exception as error:
             training_errors.append(error)
 
@@ -163,6 +194,7 @@ if __name__ == '__main__':
     df_train, df_valid, df_test = split_data(df_nf, available_exog, config)
 
     if args.prepare_only:
+        prepare_fit_data(df_train, df_valid, config)
         print('Подготовка данных завершена. Обучение не запускалось.')
     else:
         nf, model_name = train_model(df_train, df_valid, available_exog, config)
