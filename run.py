@@ -1,28 +1,101 @@
 # -*- coding: utf-8 -*-
 """Запуск всех этапов исследования N-BEATSx."""
 
+import argparse
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 
-import matplotlib.pyplot as plt
-import seaborn as sns
+import psutil
 import yaml
 
-from src.data_loader import load_data
-from src.eda import run_eda
-from src.features import prepare_features
-from src.model import prepare_model_data, split_data, train_model
-from src.forecasting import run_forecasting
-from src.metrics import evaluate_model
-from src.visualization import visualize_results
+
+def configure_cpu(config):
+    """Ограничение вычислительной нагрузки до импорта научных библиотек."""
+    percent = config['hardware']['cpu_usage_percent']
+    if type(percent) is not int or not 1 <= percent <= 100:
+        raise ValueError('hardware.cpu_usage_percent должен быть целым числом от 1 до 100.')
+
+    process = psutil.Process()
+    total = os.cpu_count() or 1
+    warnings = []
+    # Используем доступные процессу CPU, а не предполагаемые номера 0, 1, ...
+    try:
+        available = process.cpu_affinity()
+    except (AttributeError, NotImplementedError, psutil.Error, OSError) as error:
+        available = None
+        warnings.append(f'CPU affinity недоступна: {error}')
+
+    count = len(available) if available else total
+    threads = max(1, count * percent // 100)
+    affinity = None
+    if available:
+        try:
+            process.cpu_affinity(available[:threads])
+            affinity = process.cpu_affinity()
+            if len(affinity) > threads:
+                warnings.append('Не удалось полностью применить ограничение CPU affinity.')
+        except (AttributeError, NotImplementedError, psutil.Error, OSError, ValueError) as error:
+            warnings.append(f'Не удалось установить CPU affinity: {error}')
+
+    # Настройки библиотек должны быть заданы до их импорта.
+    for name in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS',
+                 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+        os.environ[name] = str(threads)
+
+    # Понижаем приоритет процесса, не повышая уже пониженный приоритет.
+    try:
+        if os.name == 'nt':
+            if process.nice() not in (psutil.IDLE_PRIORITY_CLASS,
+                                      psutil.BELOW_NORMAL_PRIORITY_CLASS):
+                process.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+        elif process.nice() < 5:
+            process.nice(5)
+        priority = str(process.nice())
+    except (AttributeError, NotImplementedError, psutil.Error, OSError) as error:
+        priority = 'не установлен'
+        warnings.append(f'Не удалось изменить приоритет: {error}')
+
+    import torch
+    torch.set_num_threads(threads)
+
+    lines = [
+        f'Всего логических процессоров: {total}',
+        f'Доступно до ограничения: {count}',
+        f'Настроенная доля логических процессоров: {percent}%',
+        f'Выделено вычислительных потоков: {threads}',
+        f'Доступные процессоры после ограничения: {affinity if affinity is not None else "не подтверждено"}',
+        f'Потоки PyTorch: {torch.get_num_threads()}',
+        f'Приоритет процесса: {priority}',
+    ]
+    lines.extend(f'Предупреждение: {warning}' for warning in warnings)
+    report = '\n'.join(lines)
+    print(report)
+    return report
 
 
-def main():
+def main(check_cpu=False):
     # 1. Загрузка конфигурации и настройка окружения
     PROJECT_ROOT = Path(__file__).resolve().parent
     with open(PROJECT_ROOT / 'configs/config.yaml', encoding='utf-8') as file:
         config = yaml.safe_load(file)
+
+    cpu_report = configure_cpu(config)
+    if check_cpu:
+        return
+
+    # Импорт после настройки CPU и вычислительных потоков.
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+
+    from src.data_loader import load_data
+    from src.eda import run_eda
+    from src.features import prepare_features
+    from src.model import prepare_model_data, split_data, train_model
+    from src.forecasting import run_forecasting
+    from src.metrics import evaluate_model
+    from src.visualization import visualize_results
 
     # Отдельная папка для каждого запуска, чтобы не перезаписывать результаты.
     run_timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -31,6 +104,7 @@ def main():
     RESULTS_DIR = RUN_DIR / 'results'
     PICTURES_DIR.mkdir(parents=True, exist_ok=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    (RESULTS_DIR / "cpu_resources.txt").write_text(cpu_report + "\n", encoding="utf-8")
 
     logging.basicConfig(level=config['logging']['level'],
                         filename=RESULTS_DIR / Path(config['logging']['file']).name,
@@ -82,4 +156,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description='Запуск исследования N-BEATSx')
+    parser.add_argument('--check-cpu', action='store_true',
+                        help='Проверить ограничение CPU без загрузки данных и обучения')
+    args = parser.parse_args()
+    main(check_cpu=args.check_cpu)
