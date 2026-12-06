@@ -134,7 +134,7 @@ def train_model(df_train, df_valid, available_exog, config):
         enable_model_summary=False
     )
 
-    nf = NeuralForecast(models=[model], freq='H')
+    nf = NeuralForecast(models=[model], freq='h')
     df_fit = prepare_fit_data(df_train, df_valid, config)
 
     # Ошибку обучения передаём в основной поток, чтобы не сообщить об успехе ошибочно.

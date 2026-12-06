@@ -4,6 +4,10 @@
 import argparse
 import logging
 import os
+import time
+import sys
+import subprocess
+from importlib.metadata import version
 from datetime import datetime
 from pathlib import Path
 
@@ -81,6 +85,9 @@ def main(check_cpu=False):
     with open(PROJECT_ROOT / 'configs/config.yaml', encoding='utf-8') as file:
         config = yaml.safe_load(file)
 
+    if config['forecast']['step'] != 3 or config['model']['horizon'] != 24:
+        raise ValueError('Для согласованного эксперимента требуется шаг 3 ч и горизонт 24 ч.')
+
     cpu_report = configure_cpu(config)
     if check_cpu:
         return
@@ -132,12 +139,44 @@ def main(check_cpu=False):
     df_train, df_valid, df_test = split_data(df_nf, available_exog, config)
 
     # 7. Обучение модели
+    start = time.perf_counter()
     nf, model_name = train_model(df_train, df_valid, available_exog, config)
 
+    training_seconds = time.perf_counter() - start
+
     # 8. Итеративное прогнозирование
-    df_test_with_pred = run_forecasting(
+    start = time.perf_counter()
+    df_test_with_pred, df_all_predictions = run_forecasting(
         nf, df_nf, df_test, available_exog, model_name, config, RESULTS_DIR
     )
+
+    forecasting_seconds = time.perf_counter() - start
+
+    # Время этапов включает служебные операции, но не EDA и графики.
+    (RESULTS_DIR / 'computational_costs.txt').write_text(
+        f'Обучение, этап целиком (с): {training_seconds:.3f}\n'
+        f'Прогнозирование и сохранение CSV (с): {forecasting_seconds:.3f}\n'
+        f'Сумма (с): {training_seconds + forecasting_seconds:.3f}\n'
+        f'Количество вызовов прогноза: {df_all_predictions["origin"].nunique()}\n',
+        encoding='utf-8')
+    (RESULTS_DIR / 'config_used.yaml').write_text(
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding='utf-8')
+    packages = ['neuralforecast', 'torch', 'pandas', 'numpy', 'scikit-learn']
+    # Фиксируем версию кода, если Git доступен в текущем окружении.
+    try:
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'],
+                                         cwd=PROJECT_ROOT, text=True).strip()
+        changes = subprocess.check_output(['git', 'status', '--porcelain'],
+                                          cwd=PROJECT_ROOT, text=True).strip()
+        git_info = f'Git: {commit}; незакоммиченные изменения: {"да" if changes else "нет"}'
+    except (OSError, subprocess.CalledProcessError):
+        git_info = 'Git: версия не определена в текущем окружении'
+    (RESULTS_DIR / 'environment.txt').write_text(
+        f'Python: {sys.version}\n'
+        + '\n'.join(f'{name}: {version(name)}' for name in packages)
+        + f'\nSeed модели: {getattr(nf.models[0], "random_seed", "не установлен")}\n'
+        + f'Train: {len(df_train)}; Valid: {len(df_valid)}; Test: {len(df_test)}\n',
+        encoding='utf-8')
 
     # Не оцениваем модель, если прогноз получен не для всех часов теста.
     if df_test_with_pred is None or df_test_with_pred.empty:
@@ -148,7 +187,7 @@ def main(check_cpu=False):
         raise RuntimeError('Прогноз не покрывает весь тестовый период.')
 
     # 9. Оценка точности
-    mae, rmse, mape, mase = evaluate_model(df_test_with_pred, RESULTS_DIR)
+    mae, rmse, mape, mase = evaluate_model(df_test_with_pred, df_all_predictions, df_train, RESULTS_DIR)
 
     # 10. Визуализация результатов
     visualize_results(df_test_with_pred, mae, rmse, mape, mase,

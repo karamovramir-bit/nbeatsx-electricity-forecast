@@ -6,7 +6,9 @@
 import gc
 import os
 import time
+import warnings
 
+import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
@@ -46,23 +48,33 @@ def block_forecast_monthly(nf_model, history_df, test_df, horizon, exog_list,
         recent_history = current_history#.iloc[-20000:]
 
         # Прогноз на все 24 часа
-        forecast = nf_model.predict(
-            df=recent_history[['ds', 'y', 'unique_id'] + exog_list],
-            futr_df=futr_block
-        )
+        # Скрываем только известное предупреждение совместимости PyTorch Lightning.
+        # Остальные предупреждения и ошибки не подавляем.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                'ignore',
+                message=r'`isinstance\(treespec, LeafSpec\)` is deprecated.*',
+                module=r'pytorch_lightning\.utilities\._pytree$'
+            )
+            forecast = nf_model.predict(
+                df=recent_history[['ds', 'y', 'unique_id'] + exog_list],
+                futr_df=futr_block
+            )
 
-        # Извлекаем только первые step значений
-        if model_name in forecast.columns:
-            pred_series = forecast[model_name]
-            if len(pred_series) >= step:
-                for j, t in enumerate(block_times):
-                    predictions.append({'ds': t, 'y_pred': pred_series.iloc[j]})
-            else:
-                print(f"Длина прогноза ({len(pred_series)}) меньше шага блока ({step})")
-                return pd.DataFrame(), current_history
-        else:
-            print(f"Не найдена колонка {model_name}. Доступны: {forecast.columns.tolist()}")
-            return pd.DataFrame(), current_history
+        # Сохраняем все значения прогноза и момент его формирования.
+        # origin — последняя известная отметка истории; lead — часы до ds.
+        if 'ds' not in forecast.columns:
+            forecast = forecast.reset_index()
+        if 'ds' not in forecast.columns or model_name not in forecast.columns:
+            raise ValueError('В результате модели отсутствуют даты или прогнозы.')
+        forecast = forecast.sort_values('ds').reset_index(drop=True)
+        if not pd.DatetimeIndex(forecast['ds']).equals(future_times):
+            raise ValueError('Даты результата модели не совпадают с прогнозным окном.')
+        if not np.isfinite(forecast[model_name].to_numpy(dtype=float)).all():
+            raise ValueError('Модель вернула некорректные прогнозы.')
+        for j, row in forecast.iterrows():
+            predictions.append({'origin': last_hist_time, 'ds': row['ds'],
+                                'lead': j + 1, 'y_pred': row[model_name]})
 
         # Добавляем фактические значения блока в историю
         actual_block = test_sorted.loc[i:block_end - 1, ['ds', 'y', 'unique_id'] + exog_list]
@@ -73,13 +85,16 @@ def block_forecast_monthly(nf_model, history_df, test_df, horizon, exog_list,
 
 
 def run_forecasting(nf, df_nf, df_test, available_exog, model_name, config, RESULTS_DIR):
-    # Параметры и данные передаются из основной программы.
+    # Возвращаем оперативный ряд и все прогнозы внутри тестового периода.
     
     print("\n" + "=" * 50)
     print("ПРОГНОЗИРОВАНИЕ НА ТЕСТОВОМ ПЕРИОДЕ")
     print("=" * 50)
 
     horizon = config['model']['horizon']
+    step = config['forecast']['step']
+    if not 1 <= step <= horizon:
+        raise ValueError('Шаг прогнозирования должен быть от 1 до horizon.')
     test_start = pd.Timestamp(config['split']['test_start'])
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
@@ -96,9 +111,8 @@ def run_forecasting(nf, df_nf, df_test, available_exog, model_name, config, RESU
 
     start_time = time.time()
 
-    # Шаг 3 (прогноз каждые 3 часа) выбран как компромисс между точностью и скоростью:
-    # история обновляется 8 раз в сутки, что значительно лучше, чем раз в сутки,
-    # но при этом число вызовов модели остаётся приемлемым (~1200).
+    # Шаг обновления истории сохраняем: 3 часа.
+    # Все 24 прогнозных значения сохраняются без дополнительных вызовов модели.
     for month in range(1, 6):
         month_df = df_test[df_test['ds'].dt.month == month].copy()
         if month_df.empty:
@@ -121,22 +135,50 @@ def run_forecasting(nf, df_nf, df_test, available_exog, model_name, config, RESU
             break
         all_predictions.append(month_preds)
         current_history = updated_history
-        pbar.update(len(month_preds))
-        print(f"✅ {month_name} завершён, получено {len(month_preds)} прогнозов.")
+        pbar.update(len(month_df))
+        print(f"✅ {month_name} завершён: {len(month_df)} часов теста, "
+              f"{len(month_preds)} прогнозных пар до ограничения по тесту.")
 
     pbar.close()
     end_time = time.time()
     print(f"\n⏱️ Прогнозирование выполнено за {end_time - start_time:.2f} секунд ({ (end_time - start_time)/60:.2f} минут).")
 
-    if not error_occurred:
-        predictions_df = pd.concat(all_predictions, ignore_index=True).sort_values('ds')
-        df_test_with_pred = df_test.merge(predictions_df, on='ds', how='inner')
-        pred_file = os.path.join(RESULTS_DIR, 'predictions_full.csv')
-        predictions_df.to_csv(pred_file, index=False)
-        print(f"\n💾 Прогнозы сохранены в файл {pred_file}")
-    else:
-        df_test_with_pred = None
+    if error_occurred or not all_predictions:
+        raise RuntimeError('Прогнозирование не завершено. Оценка отменена.')
 
-    print(f"\n🎯 Итоговое покрытие: {len(df_test_with_pred) if df_test_with_pred is not None else 0} из {len(df_test)} часов теста.")
+    # Фактические значения присоединяем только ПОСЛЕ завершения прогнозирования.
+    # Даты после конца теста не входят в оценку.
+    predictions = pd.concat(all_predictions, ignore_index=True)
+    predictions = predictions.merge(df_test[['ds', 'y']], on='ds', how='inner',
+                                    validate='many_to_one')
+    predictions = predictions.sort_values(['origin', 'lead']).reset_index(drop=True)
+    if predictions.duplicated(['origin', 'ds']).any():
+        raise ValueError('Повторяется прогноз для одной пары origin и ds.')
 
-    return df_test_with_pred
+    # Проверяем, что ни одна прогнозная пара внутри теста не потеряна.
+    test_times = pd.DatetimeIndex(df_test['ds'].sort_values())
+    expected = [(t - pd.Timedelta(hours=1), lead)
+                for t in test_times[::step]
+                for lead in range(1, horizon + 1)
+                if t + pd.Timedelta(hours=lead - 1) <= test_times[-1]]
+    if list(zip(predictions['origin'], predictions['lead'])) != expected:
+        raise ValueError('Неполное покрытие прогнозных окон.')
+
+    predictions['error'] = predictions['y'] - predictions['y_pred']
+    predictions['abs_error'] = predictions['error'].abs()
+    predictions = predictions[['origin', 'ds', 'lead', 'y', 'y_pred', 'error', 'abs_error']]
+    operational = predictions[predictions['lead'] <= step].sort_values('ds').copy()
+    if not pd.DatetimeIndex(operational['ds']).equals(test_times):
+        raise ValueError('Оперативный прогноз не покрывает весь тестовый период.')
+
+    # Прежний файл сохраняет один прогноз на каждый час; теперь также факт и ошибки.
+    operational.to_csv(os.path.join(RESULTS_DIR, 'predictions_full.csv'), index=False)
+    predictions.to_csv(os.path.join(RESULTS_DIR, 'predictions_all_horizons.csv'), index=False)
+    print(f"\nИтоговое покрытие: {len(operational)} из {len(df_test)} часов теста.")
+    print(f"Сохранено прогнозных пар на горизонте 1–{horizon} ч: {len(predictions)}.")
+    print(f"Полных прогнозных окон: {(predictions.groupby('origin').size() == horizon).sum()}.")
+
+    # Сохраняем прежний набор столбцов для существующих графиков.
+    df_test_with_pred = df_test.merge(operational.drop(columns='y'), on='ds',
+                                      validate='one_to_one').sort_values('ds')
+    return df_test_with_pred, predictions
