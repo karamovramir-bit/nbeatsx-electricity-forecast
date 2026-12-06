@@ -129,10 +129,12 @@ def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
     # Сдвиг до удаления начальных строк сохраняет прежние границы выборок.
     df['Temperature_lag24h'] = df['Temperature'].shift(24)
 
-    # --- Годовые лаги ---
-    # Сдвиг на 8760 часов (365*24) и 17520 часов (2*365*24)
-    df['lag_1year'] = df['Volume'].shift(8760)
-    df['lag_2year'] = df['Volume'].shift(17520)
+    # --- Годовые лаги с учётом високосных лет ---
+    # Ищем нагрузку по соответствующей календарной дате и часу.
+    #Для 29 февраля в невисокосном году DateOffset выбирает 28 февраля.
+    volume_by_date = df.set_index('Date')['Volume']
+    df['lag_1year'] = (df['Date'] - pd.DateOffset(years=1)).map(volume_by_date)
+    df['lag_2year'] = (df['Date'] - pd.DateOffset(years=2)).map(volume_by_date)
 
     # Удаляем строки, где появились NaN из-за сдвигов (первые 2 года данных)
     df = df.dropna(subset=['lag_1year', 'lag_2year']).reset_index(drop=True)
